@@ -1,0 +1,82 @@
+name: Build release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch pinned llama.cpp and apply patch
+        shell: bash
+        run: |
+          set -eu
+          git -c core.autocrlf=false clone --depth 1 --branch b13494 https://github.com/ggml-org/llama.cpp.git upstream
+          test "$(git -C upstream rev-parse HEAD)" = "$(cat llama.commit)"
+          git -C upstream apply ../patches/decider.patch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fLsS --retry 3 https://sdk.lunarg.com/sdk/download/1.4.309.0/windows/vulkan_sdk.exe -o sdk.exe
+          if ((Get-FileHash sdk.exe).Hash -ne '48B132169B64FE65CDB0F20970195335A65354E73F1EA5373032C2A8BBAD4297') { throw 'SDK checksum' }
+          7z x sdk.exe -osdk Bin Include Lib
+          $env:VULKAN_SDK = "$PWD/sdk"
+          cmake -S upstream -B build -G "Visual Studio 17 2022" -A x64 -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
+          cmake --build build --config Release --target llama-server llama-gguf-split --parallel 6
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          python package.py build/bin/Release assets
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          Expand-Archive assets/*.zip test
+          ./test/llama-server.exe --version
+      - name: Apple Silicon
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          cmake -S upstream -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build --target llama-server --parallel 3
+          python package.py build/bin assets
+          unzip -q 'assets/*.zip' -d test
+          lipo -verify_arch arm64 test/llama-server
+          otool -L test/llama-server
+          if otool -L test/llama-server | tail -n +2 | grep -Ev '^[[:space:]]+/(usr/lib|System/Library)/'; then exit 1; fi
+          test/llama-server --version
+          test/llama-server --device none --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.os }}
+          path: assets/*
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          pattern: runtime-*
+          merge-multiple: true
+      - name: Attach verified runtimes and notices
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd assets && sha256sum -c *.zip.sha256)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file THIRD_PARTY.md assets/* licenses/* model.sha256

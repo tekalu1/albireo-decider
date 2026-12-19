@@ -1,0 +1,8 @@
+/upstream/
+/build/
+/assets/
+/source/
+/.venv/
+*.gguf
+*.zip
+__pycache__/
